@@ -383,4 +383,288 @@ def maybe_recalibrate(eval_log: list[dict[str, Any]], cal: dict[str, Any]) -> tu
     m = len(s)
     ratio = (sum(x["reg_total"] for x in s) / m) / max(1.0, sum(x["pred_xg_h"] + x["pred_xg_a"] for x in s) / m)
     new_scale = round(max(0.92, min(1.08, c["goal_scale"] * (1.0 + 0.35 * (ratio - 1.0)))), 4)
-    hw_diff = (sum(x["actual_home_win"] for x in
+    hw_diff = (sum(x["actual_home_win"] for x in s) - sum(x["p_ml_home"] for x in s)) / m
+    new_ha = round(max(0.02, min(0.11, c["home_adv"] + 0.25 * hw_diff)), 4)
+    out = {"home_adv": new_ha, "goal_scale": new_scale, "draw_boost": c["draw_boost"], "last_calibrated_n": n}
+    return out, f"🔧 Modell wurde nach {n} Spielen automatisch nachkalibriert."
+
+
+def load_json(path: Path, default: Any) -> Any:
+    if not path.exists():
+        return default
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return default
+
+
+def save_json(path: Path, payload: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+def send_telegram(text: str, dry_run: bool = False) -> None:
+    if dry_run:
+        print("\n--- [DRY-RUN TELEGRAM] ---\n" + text + "\n--- [END] ---\n")
+        return
+    token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+    chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+    if not token or not chat_id:
+        print("WARN: TELEGRAM Secrets fehlen!\n" + text)
+        return
+    chunks, cur = [], ""
+    for para in text.split("\n\n"):
+        cand = f"{cur}\n\n{para}" if cur else para
+        if len(cand) > 3800:
+            if cur: chunks.append(cur)
+            cur = para
+        else:
+            cur = cand
+    if cur:
+        chunks.append(cur)
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
+    for chunk in chunks:
+        data = urllib.parse.urlencode({"chat_id": chat_id, "text": chunk, "parse_mode": "HTML", "disable_web_page_preview": "true"}).encode("utf-8")
+        with urllib.request.urlopen(urllib.request.Request(url, data=data, method="POST"), timeout=15) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+            if not body.get("ok"):
+                raise RuntimeError(f"Telegram Fehler: {body}")
+
+
+def analyze_game_signal(
+    g: dict[str, Any], ht: dict[str, Any], at: dict[str, Any],
+    ha: dict[str, Any], aa: dict[str, Any],
+    hb2b: bool, ab2b: bool, h34: bool, a34: bool,
+    lh: float, la: float, mk: dict[str, Any],
+) -> tuple[bool, str]:
+    hn, an = html.escape(ht["name"]), html.escape(at["name"])
+    hs, as_ = html.escape(ht["shortName"]), html.escape(at["shortName"])
+    reasons: list[str] = []
+    want_home = want_away = want_over = False
+
+    if ha["is_backup"]:
+        reasons.append(
+            f"bei <b>{hn}</b> startet Backup-Goalie <b>{html.escape(ha['starter_name'])}</b> "
+            f"({ha['sv_txt']}) statt Nr. 1 {html.escape(ha['primary_name'])}"
+        )
+        want_away = want_over = True
+    if aa["is_backup"]:
+        reasons.append(
+            f"bei <b>{an}</b> startet Backup-Goalie <b>{html.escape(aa['starter_name'])}</b> "
+            f"({aa['sv_txt']}) statt Nr. 1 {html.escape(aa['primary_name'])}"
+        )
+        want_home = want_over = True
+
+    if ha["topscorer_missing"] or len(ha["missing_stars"]) >= 2:
+        reasons.append(f"bei {hn} fehlen wichtige Scorer ({html.escape(', '.join(ha['missing_stars']))})")
+        want_away = True
+    if aa["topscorer_missing"] or len(aa["missing_stars"]) >= 2:
+        reasons.append(f"bei {an} fehlen wichtige Scorer ({html.escape(', '.join(aa['missing_stars']))})")
+        want_home = True
+
+    if hb2b and not ab2b:
+        reasons.append(f"{hn} hat gestern schon gespielt (Back-to-Back), während {an} ausgeruht ist")
+        want_away = True
+    elif ab2b and not hb2b:
+        reasons.append(f"{an} hat gestern schon gespielt (Back-to-Back), während {hn} ausgeruht ist")
+        want_home = True
+    elif h34 and not a34 and (ha["is_backup"] or ha["missing_stars"]):
+        reasons.append(f"{hn} steckt im 3-Spiele-in-4-Tagen-Programm")
+    elif a34 and not h34 and (aa["is_backup"] or aa["missing_stars"]):
+        reasons.append(f"{an} steckt im 3-Spiele-in-4-Tagen-Programm")
+
+    if reasons:
+        focus: list[str] = []
+        if want_home:
+            focus.append(f"{hs} (H2H ab {min_loro(mk['ML_H']):.2f} / 1X2 ab {min_loro(mk['1']):.2f})")
+        if want_away:
+            focus.append(f"{as_} (H2H ab {min_loro(mk['ML_A']):.2f} / 1X2 ab {min_loro(mk['2']):.2f})")
+        if want_over:
+            focus.append(f"Über 5.5 ab {min_loro(mk['OV55']):.2f}")
+        why = "; ".join(reasons)
+        why = why[0].upper() + why[1:] + "."
+        txt = (
+            f"🚨 <b>{hn} vs. {an}</b> ({g['_time_ch']})\n"
+            f"<b>Warum:</b> {why}\n"
+            f"<b>Interessant auf LoRo:</b> {' · '.join(focus)}"
+        )
+        return True, txt
+
+    if ha["confirmed"] and aa["confirmed"]:
+        g_note = f"{html.escape(ha['starter_name'])} vs. {html.escape(aa['starter_name'])}, keine Auffälligkeiten"
+    else:
+        g_note = "Aufstellungen noch nicht online"
+    txt = f"• <b>{hs} vs. {as_}</b> ({g['_time_ch']}): {g_note}."
+    return False, txt
+
+
+def send_pregame(selected: list[dict[str, Any]], used_date: str, standings: list[dict[str, Any]],
+                 all_games: list[dict[str, Any]], players: list[dict[str, Any]], dry_run: bool, mark_sent: bool) -> None:
+    xg_cache = load_json(XG_CACHE_FILE, {})
+    cal = load_json(CALIBRATION_FILE, DEFAULT_CALIBRATION)
+    preds = load_json(PREDICTIONS_FILE, {})
+    sent_log = load_json(SENT_LOG_FILE, {"pregame": {}, "postgame": {}})
+    mdata = build_team_ratings(standings, all_games, xg_cache)
+    profiles = build_roster_profiles(players)
+
+    alert_blocks, quiet_lines, sent_ids = [], [], []
+    for g in selected:
+        gid, hid, aid = str(g["gameId"]), str(g["homeTeamId"]), str(g["awayTeamId"])
+        if hid not in mdata["teams"] or aid not in mdata["teams"]:
+            continue
+        detail = fetch_game_detail(gid)
+        lu_h, lu_a = parse_lineup(detail.get("lineupHome")), parse_lineup(detail.get("lineupAway"))
+        ha, aa = evaluate_lineup(hid, lu_h, profiles), evaluate_lineup(aid, lu_a, profiles)
+        hb2b, h34 = detect_fatigue(hid, used_date, all_games)
+        ab2b, a34 = detect_fatigue(aid, used_date, all_games)
+        lh, la = expected_goals(hid, aid, mdata, ha, aa, hb2b, ab2b, h34, a34, cal)
+        mk = compute_markets(lh, la, float(cal.get("draw_boost", 1.26)))
+        ht, at = mdata["teams"][hid], mdata["teams"][aid]
+
+        is_alert, text = analyze_game_signal(g, ht, at, ha, aa, hb2b, ab2b, h34, a34, lh, la, mk)
+        if is_alert:
+            alert_blocks.append(text)
+        else:
+            quiet_lines.append(text)
+
+        preds[gid] = {
+            "gameId": gid, "date": used_date, "match": f"{ht['shortName']} vs {at['shortName']}",
+            "lam_h": round(lh, 3), "lam_a": round(la, 3), "p_ml_home": round(mk["ML_H"], 4),
+            "p_ov55": round(mk["OV55"], 4), "lineups_confirmed": lu_h["confirmed"] and lu_a["confirmed"],
+        }
+        sent_ids.append(gid)
+
+    if not alert_blocks and not quiet_lines:
+        return
+
+    d_fmt = datetime.strptime(used_date, "%Y-%m-%d").strftime("%d.%m.%Y")
+    parts: list[str] = []
+    if alert_blocks:
+        parts.append(
+            f"📣 <b>NL Check ({d_fmt}) — Bitte LoRo-Quoten senden!</b>\n"
+            f"Bei {len(alert_blocks)} Spiel(en) gibt es heute ein echtes Signal:"
+        )
+        parts.extend(alert_blocks)
+        if quiet_lines:
+            parts.append("<b>Rest ruhig (kein Screenshot nötig):</b>\n" + "\n".join(quiet_lines))
+    else:
+        parts.append(
+            f"😴 <b>NL Check ({d_fmt}) — Kein Screenshot nötig</b>\n"
+            f"Heute gibt es keine Backup-Goalies, keine überraschenden Star-Ausfälle und kein Back-to-Back.\n\n"
+            + "\n".join(quiet_lines)
+        )
+
+    send_telegram("\n\n".join(parts), dry_run=dry_run)
+    if not dry_run:
+        save_json(PREDICTIONS_FILE, preds)
+        if mark_sent:
+            now_iso = datetime.now(TZ_CH).isoformat(timespec="seconds")
+            for gid in sent_ids:
+                sent_log.setdefault("pregame", {})[gid] = now_iso
+            save_json(SENT_LOG_FILE, sent_log)
+
+
+def run_postgame_date(target_date: str, day_games: list[dict[str, Any]], dry_run: bool, mark_sent: bool) -> None:
+    xg_cache = load_json(XG_CACHE_FILE, {})
+    preds = load_json(PREDICTIONS_FILE, {})
+    eval_log = load_json(EVAL_LOG_FILE, [])
+    cal = load_json(CALIBRATION_FILE, DEFAULT_CALIBRATION)
+    sent_log = load_json(SENT_LOG_FILE, {"pregame": {}, "postgame": {}})
+
+    finished = [g for g in day_games if g.get("status") == "finished"]
+    if not finished:
+        return
+    graded_ids = {str(x["gameId"]) for x in eval_log}
+    lines = []
+    for g in finished:
+        gid = str(g["gameId"])
+        hr, ar = int(g["homeTeamResult"]), int(g["awayTeamResult"])
+        ot_tag = " n.P." if g.get("isShootout") else (" n.V." if g.get("isOvertime") else "")
+        is_ot = bool(g.get("isOvertime") or g.get("isShootout"))
+        if gid not in xg_cache:
+            h_xg, a_xg = extract_game_xg(fetch_game_detail(gid))
+            if h_xg is not None and a_xg is not None:
+                xg_cache[gid] = {"date": target_date, "home": g["homeTeamShortName"], "away": g["awayTeamShortName"], "home_xg": h_xg, "away_xg": a_xg}
+        else:
+            h_xg, a_xg = xg_cache[gid].get("home_xg"), xg_cache[gid].get("away_xg")
+        xg_txt = f" (xG {h_xg:.1f}:{a_xg:.1f})" if (h_xg is not None and a_xg is not None) else ""
+        pred = preds.get(gid)
+        if pred and gid not in graded_ids:
+            eval_log.append(grade_prediction(pred, hr, ar, is_ot))
+            graded_ids.add(gid)
+        lines.append(f"• <b>{html.escape(g['homeTeamShortName'])} {hr}:{ar} {html.escape(g['awayTeamShortName'])}</b>{ot_tag}{xg_txt}")
+
+    new_cal, cal_note = maybe_recalibrate(eval_log, cal)
+    d_fmt = datetime.strptime(target_date, "%Y-%m-%d").strftime("%d.%m.%Y")
+    footer = f"Alle Spiele sind durch — xG-Daten wurden gespeichert ({len(xg_cache)} Spiele in der Datenbank)."
+    if eval_log:
+        n = len(eval_log)
+        hits = sum(1 for x in eval_log if (x["p_ml_home"] >= 0.5) == (x["actual_home_win"] == 1))
+        footer += f"\nModell-Bilanz bisher: {hits}/{n} richtig ({hits/n*100:.0f}%)."
+    if cal_note:
+        footer += f"\n{cal_note}"
+    send_telegram(f"🌙 <b>NL Abend-Update ({d_fmt})</b>\n\n" + "\n".join(lines) + "\n\n" + footer, dry_run=dry_run)
+    if not dry_run:
+        save_json(XG_CACHE_FILE, xg_cache)
+        save_json(EVAL_LOG_FILE, eval_log)
+        save_json(CALIBRATION_FILE, new_cal)
+        if mark_sent:
+            sent_log.setdefault("postgame", {})[target_date] = datetime.now(TZ_CH).isoformat(timespec="seconds")
+            save_json(SENT_LOG_FILE, sent_log)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--mode", choices=["auto", "pregame", "postgame", "test"], required=True)
+    parser.add_argument("--date", help="YYYY-MM-DD (optional)")
+    parser.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args()
+
+    now_ch = datetime.now(TZ_CH)
+    season = current_nl_season(now_ch)
+    standings = fetch_standings(season)
+    nl_ids = {str(t["teamId"]) for t in standings}
+    all_games = fetch_games(season, nl_ids)
+
+    if args.mode == "auto":
+        sent_log = load_json(SENT_LOG_FILE, {"pregame": {}, "postgame": {}})
+        today = now_ch.strftime("%Y-%m-%d")
+        yest = (now_ch.date() - timedelta(days=1)).strftime("%Y-%m-%d")
+        due = [
+            g for g in all_games
+            if g["_date_ch"] == today and g.get("status") != "finished"
+            and str(g["gameId"]) not in sent_log.get("pregame", {})
+            and PREGAME_MIN_BEFORE <= (g["_dt_ch"] - now_ch).total_seconds() / 60.0 <= PREGAME_MAX_BEFORE
+        ]
+        if due:
+            send_pregame(due, today, standings, all_games, fetch_players(season), args.dry_run, mark_sent=True)
+        else:
+            print(f"Auto Pregame ({now_ch.strftime('%H:%M')} CH): kein Spiel im 55-Min-Fenster.")
+        for chk in (yest, today):
+            if chk in sent_log.get("postgame", {}):
+                continue
+            dg = [g for g in all_games if g["_date_ch"] == chk]
+            if dg and any(g.get("status") == "finished" for g in dg) and all(
+                g.get("status") == "finished" or g.get("baseStatus") in ("finished", "canceled") for g in dg
+            ):
+                run_postgame_date(chk, dg, args.dry_run, mark_sent=True)
+        return 0
+
+    target = args.date or now_ch.strftime("%Y-%m-%d")
+    if args.mode in ("pregame", "test"):
+        sel = [g for g in all_games if g["_date_ch"] == target]
+        used = target
+        if not sel and args.mode == "test":
+            up = [g for g in all_games if g["_date_ch"] >= target and g.get("status") != "finished"]
+            if up:
+                used = up[0]["_date_ch"]
+                sel = [g for g in up if g["_date_ch"] == used]
+        if sel:
+            send_pregame(sel, used, standings, all_games, fetch_players(season), args.dry_run, mark_sent=(args.mode == "pregame"))
+    elif args.mode == "postgame":
+        run_postgame_date(target, [g for g in all_games if g["_date_ch"] == target], args.dry_run, mark_sent=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
