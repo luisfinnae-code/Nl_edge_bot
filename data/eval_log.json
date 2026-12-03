@@ -1,0 +1,15 @@
+[
+  {
+    "gameId": "20271105000300",
+    "date": "2026-12-02",
+    "match": "LHC vs SCL",
+    "pred_xg_h": 3.34,
+    "pred_xg_a": 2.82,
+    "actual_h": 2,
+    "actual_a": 1,
+    "reg_total": 3,
+    "p_ml_home": 0.5818,
+    "actual_home_win": 1,
+    "brier_ml": 0.1749
+  }
+]
