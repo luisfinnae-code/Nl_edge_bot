@@ -1,4 +1,4 @@
-"""NL Edge Bot v2 — All-in-One mit klaren, natürlichen Telegram-Alerts."""
+"""NL Edge Bot v2 — Turbo Event-gesteuerte Alerts (ab 2h15 vor Spielbeginn)."""
 from __future__ import annotations
 
 import argparse
@@ -39,10 +39,11 @@ THREE_IN_FOUR = 0.025
 MISSING_STAR_OFF = 0.035
 GOALIE_PRIOR_SHOTS = 260.0
 BACKUP_FALLBACK_ADJ = 0.095
-PERIOD_SHARES = (0.30, 0.34, 0.36)
 MAX_GOALS = 22
+
 PREGAME_MIN_BEFORE = 5
-PREGAME_MAX_BEFORE = 62
+PREGAME_EARLY_WINDOW = 135
+PREGAME_DEADLINE = 58
 
 _last_req_ts = 0.0
 
@@ -251,14 +252,15 @@ def build_roster_profiles(players: list[dict[str, Any]]) -> dict[str, Any]:
         tid: sorted([s for s in sks if s["gp"] >= 8], key=lambda x: (x["isTopscorer"], x["ppg"], x["pts"]), reverse=True)[:5]
         for tid, sks in sk_by_team.items()
     }
-    return {"goalies": team_goalies, "key_skaters": team_stars}
+    return {"league_sv": league_sv, "goalies": team_goalies, "key_skaters": team_stars}
 
 
 def evaluate_lineup(team_id: str, lineup: dict[str, Any], profiles: dict[str, Any]) -> dict[str, Any]:
     gk_info = profiles["goalies"].get(team_id, {})
     primary, by_id = gk_info.get("primary"), gk_info.get("by_id", {})
+    league_sv = float(profiles.get("league_sv", 0.908))
     starter = lineup.get("starter_goalie")
-    is_backup, goalie_adj = False, 0.0
+    is_backup, significant_backup, goalie_adj = False, False, 0.0
     starter_name = primary["name"] if primary else "unbekannt"
     primary_name = primary["name"] if primary else "Nr. 1"
     sv_txt = f"{primary['raw_sv']*100:.1f}%" if (primary and primary["raw_sv"] is not None) else "?"
@@ -273,14 +275,20 @@ def evaluate_lineup(team_id: str, lineup: dict[str, Any], profiles: dict[str, An
             ga_s, ga_p = max(0.04, 1.0 - stat["shrunk_sv"]), max(0.04, 1.0 - primary["shrunk_sv"])
             if stat["gp"] < 3 and is_backup:
                 goalie_adj = BACKUP_FALLBACK_ADJ
+                significant_backup = True
             else:
                 goalie_adj = max(-0.10, min(0.15, math.log(ga_s / ga_p)))
                 if is_backup:
-                    goalie_adj = max(goalie_adj, 0.04)
+                    drop = primary["shrunk_sv"] - stat["shrunk_sv"]
+                    below_avg = (stat["raw_sv"] is not None and stat["raw_sv"] < league_sv - 0.005)
+                    if drop >= 0.010 or below_avg:
+                        significant_backup = True
+                        goalie_adj = max(goalie_adj, 0.05)
             sv_txt = f"{stat['raw_sv']*100:.1f}%" if stat["raw_sv"] is not None else "Debüt"
         else:
             if is_backup:
                 goalie_adj = BACKUP_FALLBACK_ADJ
+                significant_backup = True
             sv_txt = "Debüt"
 
     missing: list[str] = []
@@ -296,6 +304,7 @@ def evaluate_lineup(team_id: str, lineup: dict[str, Any], profiles: dict[str, An
     return {
         "confirmed": bool(lineup.get("confirmed")),
         "is_backup": is_backup,
+        "significant_backup": significant_backup,
         "goalie_adj": goalie_adj,
         "off_adj": -MISSING_STAR_OFF * min(3, len(missing)),
         "starter_name": starter_name,
@@ -435,20 +444,20 @@ def analyze_game_signal(
     g: dict[str, Any], ht: dict[str, Any], at: dict[str, Any],
     ha: dict[str, Any], aa: dict[str, Any],
     hb2b: bool, ab2b: bool, h34: bool, a34: bool,
-    lh: float, la: float, mk: dict[str, Any],
+    mk: dict[str, Any],
 ) -> tuple[bool, str]:
     hn, an = html.escape(ht["name"]), html.escape(at["name"])
     hs, as_ = html.escape(ht["shortName"]), html.escape(at["shortName"])
     reasons: list[str] = []
     want_home = want_away = want_over = False
 
-    if ha["is_backup"]:
+    if ha["significant_backup"]:
         reasons.append(
             f"bei <b>{hn}</b> startet Backup-Goalie <b>{html.escape(ha['starter_name'])}</b> "
             f"({ha['sv_txt']}) statt Nr. 1 {html.escape(ha['primary_name'])}"
         )
         want_away = want_over = True
-    if aa["is_backup"]:
+    if aa["significant_backup"]:
         reasons.append(
             f"bei <b>{an}</b> startet Backup-Goalie <b>{html.escape(aa['starter_name'])}</b> "
             f"({aa['sv_txt']}) statt Nr. 1 {html.escape(aa['primary_name'])}"
@@ -468,9 +477,9 @@ def analyze_game_signal(
     elif ab2b and not hb2b:
         reasons.append(f"{an} hat gestern schon gespielt (Back-to-Back), während {hn} ausgeruht ist")
         want_home = True
-    elif h34 and not a34 and (ha["is_backup"] or ha["missing_stars"]):
+    elif h34 and not a34 and (ha["significant_backup"] or ha["missing_stars"]):
         reasons.append(f"{hn} steckt im 3-Spiele-in-4-Tagen-Programm")
-    elif a34 and not h34 and (aa["is_backup"] or aa["missing_stars"]):
+    elif a34 and not h34 and (aa["significant_backup"] or aa["missing_stars"]):
         reasons.append(f"{an} steckt im 3-Spiele-in-4-Tagen-Programm")
 
     if reasons:
@@ -491,77 +500,179 @@ def analyze_game_signal(
         return True, txt
 
     if ha["confirmed"] and aa["confirmed"]:
-        g_note = f"{html.escape(ha['starter_name'])} vs. {html.escape(aa['starter_name'])}, keine Auffälligkeiten"
+        extra = ""
+        if ha["missing_stars"]:
+            extra = f" (es fehlt: {html.escape(', '.join(ha['missing_stars']))})"
+        elif aa["missing_stars"]:
+            extra = f" (es fehlt: {html.escape(', '.join(aa['missing_stars']))})"
+        g_note = f"{html.escape(ha['starter_name'])} vs. {html.escape(aa['starter_name'])}, ruhig{extra}"
     else:
         g_note = "Aufstellungen noch nicht online"
-    txt = f"• <b>{hs} vs. {as_}</b> ({g['_time_ch']}): {g_note}."
-    return False, txt
+    return False, f"• <b>{hs} vs. {as_}</b> ({g['_time_ch']}): {g_note}."
 
 
-def send_pregame(selected: list[dict[str, Any]], used_date: str, standings: list[dict[str, Any]],
-                 all_games: list[dict[str, Any]], players: list[dict[str, Any]], dry_run: bool, mark_sent: bool) -> None:
+def _evaluate_game(
+    g: dict[str, Any], used_date: str, all_games: list[dict[str, Any]],
+    mdata: dict[str, Any], profiles: dict[str, Any], cal: dict[str, Any],
+) -> dict[str, Any] | None:
+    gid, hid, aid = str(g["gameId"]), str(g["homeTeamId"]), str(g["awayTeamId"])
+    if hid not in mdata["teams"] or aid not in mdata["teams"]:
+        return None
+    detail = fetch_game_detail(gid)
+    lu_h, lu_a = parse_lineup(detail.get("lineupHome")), parse_lineup(detail.get("lineupAway"))
+    ha, aa = evaluate_lineup(hid, lu_h, profiles), evaluate_lineup(aid, lu_a, profiles)
+    hb2b, h34 = detect_fatigue(hid, used_date, all_games)
+    ab2b, a34 = detect_fatigue(aid, used_date, all_games)
+    lh, la = expected_goals(hid, aid, mdata, ha, aa, hb2b, ab2b, h34, a34, cal)
+    mk = compute_markets(lh, la, float(cal.get("draw_boost", 1.26)))
+    ht, at = mdata["teams"][hid], mdata["teams"][aid]
+    is_alert, text = analyze_game_signal(g, ht, at, ha, aa, hb2b, ab2b, h34, a34, mk)
+    confirmed = lu_h["confirmed"] and lu_a["confirmed"]
+    pred = {
+        "gameId": gid, "date": used_date, "match": f"{ht['shortName']} vs {at['shortName']}",
+        "lam_h": round(lh, 3), "lam_a": round(la, 3), "p_ml_home": round(mk["ML_H"], 4),
+        "p_ov55": round(mk["OV55"], 4), "lineups_confirmed": confirmed,
+    }
+    return {"gid": gid, "confirmed": confirmed, "is_alert": is_alert, "text": text, "pred": pred}
+
+
+def run_auto_pregame(now_ch: datetime, standings: list[dict[str, Any]], all_games: list[dict[str, Any]], dry_run: bool) -> None:
+    today = now_ch.strftime("%Y-%m-%d")
+    sent_log = load_json(SENT_LOG_FILE, {"pregame_alert": {}, "pregame_quiet_slot": {}, "postgame": {}})
+    alert_sent = sent_log.setdefault("pregame_alert", {})
+    quiet_slot_sent = sent_log.setdefault("pregame_quiet_slot", {})
+
+    by_time: dict[str, list[dict[str, Any]]] = {}
+    for g in all_games:
+        if g["_date_ch"] != today or g.get("status") == "finished":
+            continue
+        mins = (g["_dt_ch"] - now_ch).total_seconds() / 60.0
+        if PREGAME_MIN_BEFORE <= mins <= PREGAME_EARLY_WINDOW:
+            by_time.setdefault(g["_time_ch"], []).append(g)
+
+    if not by_time:
+        print(f"Auto Pregame ({now_ch.strftime('%H:%M')} CH): kein Spiel im 2h15-Fenster.")
+        return
+
     xg_cache = load_json(XG_CACHE_FILE, {})
     cal = load_json(CALIBRATION_FILE, DEFAULT_CALIBRATION)
     preds = load_json(PREDICTIONS_FILE, {})
-    sent_log = load_json(SENT_LOG_FILE, {"pregame": {}, "postgame": {}})
     mdata = build_team_ratings(standings, all_games, xg_cache)
-    profiles = build_roster_profiles(players)
+    profiles = build_roster_profiles(fetch_players(current_nl_season(now_ch)))
+    d_fmt = datetime.strptime(today, "%Y-%m-%d").strftime("%d.%m.%Y")
+    now_iso = now_ch.isoformat(timespec="seconds")
+    dirty_state = False
 
-    alert_blocks, quiet_lines, sent_ids = [], [], []
-    for g in selected:
-        gid, hid, aid = str(g["gameId"]), str(g["homeTeamId"]), str(g["awayTeamId"])
-        if hid not in mdata["teams"] or aid not in mdata["teams"]:
+    for time_ch, slot_games in sorted(by_time.items()):
+        slot_key = f"{today}_{time_ch}"
+        mins_left = (slot_games[0]["_dt_ch"] - now_ch).total_seconds() / 60.0
+        at_deadline = mins_left <= PREGAME_DEADLINE
+
+        unalerted = [g for g in slot_games if str(g["gameId"]) not in alert_sent]
+        if not unalerted and slot_key in quiet_slot_sent:
             continue
-        detail = fetch_game_detail(gid)
-        lu_h, lu_a = parse_lineup(detail.get("lineupHome")), parse_lineup(detail.get("lineupAway"))
-        ha, aa = evaluate_lineup(hid, lu_h, profiles), evaluate_lineup(aid, lu_a, profiles)
-        hb2b, h34 = detect_fatigue(hid, used_date, all_games)
-        ab2b, a34 = detect_fatigue(aid, used_date, all_games)
-        lh, la = expected_goals(hid, aid, mdata, ha, aa, hb2b, ab2b, h34, a34, cal)
-        mk = compute_markets(lh, la, float(cal.get("draw_boost", 1.26)))
-        ht, at = mdata["teams"][hid], mdata["teams"][aid]
 
-        is_alert, text = analyze_game_signal(g, ht, at, ha, aa, hb2b, ab2b, h34, a34, lh, la, mk)
-        if is_alert:
-            alert_blocks.append(text)
+        new_alerts: list[tuple[str, str]] = []
+        quiet_lines: list[str] = []
+        pending_count = 0
+        had_earlier_alert = len(unalerted) < len(slot_games)
+
+        for g in unalerted:
+            res = _evaluate_game(g, today, all_games, mdata, profiles, cal)
+            if not res:
+                continue
+            preds[res["gid"]] = res["pred"]
+            dirty_state = True
+            if res["confirmed"]:
+                if res["is_alert"]:
+                    new_alerts.append((res["gid"], res["text"]))
+                else:
+                    quiet_lines.append(res["text"])
+            else:
+                pending_count += 1
+                if at_deadline:
+                    if res["is_alert"]:
+                        new_alerts.append((res["gid"], res["text"]))
+                    else:
+                        quiet_lines.append(res["text"])
+
+        slot_complete = (pending_count == 0) or at_deadline
+        send_quiet_now = slot_complete and (slot_key not in quiet_slot_sent) and bool(quiet_lines)
+
+        if new_alerts:
+            parts = [
+                f"📣 <b>NL Alarm ({d_fmt}, {time_ch}) — Bitte LoRo-Quoten senden!</b>\n"
+                f"Bei {len(new_alerts)} Spiel(en) gibt es sofort ein echtes Signal:"
+            ]
+            parts.extend(txt for _, txt in new_alerts)
+            if send_quiet_now:
+                parts.append("<b>Rest ruhig (kein Screenshot nötig):</b>\n" + "\n".join(quiet_lines))
+            elif pending_count > 0:
+                parts.append(f"<i>({pending_count} weitere Aufstellung(en) für {time_ch} noch offen — ich melde mich, sobald sie da sind.)</i>")
+            send_telegram("\n\n".join(parts), dry_run=dry_run)
+            for gid, _ in new_alerts:
+                alert_sent[gid] = now_iso
+            if send_quiet_now:
+                quiet_slot_sent[slot_key] = now_iso
+            dirty_state = True
+        elif send_quiet_now:
+            if had_earlier_alert:
+                msg = (
+                    f"✅ <b>Restliche {time_ch}-Spiele ({d_fmt}) ruhig</b>\n"
+                    f"Keine weiteren Auffälligkeiten — kein weiterer Screenshot nötig:\n\n" + "\n".join(quiet_lines)
+                )
+            else:
+                msg = (
+                    f"😴 <b>NL Check ({d_fmt}, {time_ch}) — Kein Screenshot nötig</b>\n"
+                    f"Alle Aufstellungen sind geprüft: keine schwachen Backup-Goalies, keine Star-Ausfälle, kein Back-to-Back.\n\n"
+                    + "\n".join(quiet_lines)
+                )
+            send_telegram(msg, dry_run=dry_run)
+            quiet_slot_sent[slot_key] = now_iso
+            dirty_state = True
         else:
-            quiet_lines.append(text)
+            print(f"Slot {slot_key} ({now_ch.strftime('%H:%M')} CH): {pending_count} Aufstellung(en) noch offen, warte noch.")
 
-        preds[gid] = {
-            "gameId": gid, "date": used_date, "match": f"{ht['shortName']} vs {at['shortName']}",
-            "lam_h": round(lh, 3), "lam_a": round(la, 3), "p_ml_home": round(mk["ML_H"], 4),
-            "p_ov55": round(mk["OV55"], 4), "lineups_confirmed": lu_h["confirmed"] and lu_a["confirmed"],
-        }
-        sent_ids.append(gid)
+    if dirty_state and not dry_run:
+        save_json(PREDICTIONS_FILE, preds)
+        save_json(SENT_LOG_FILE, sent_log)
 
-    if not alert_blocks and not quiet_lines:
+
+def run_manual_pregame(selected: list[dict[str, Any]], used_date: str, standings: list[dict[str, Any]],
+                       all_games: list[dict[str, Any]], dry_run: bool) -> None:
+    xg_cache = load_json(XG_CACHE_FILE, {})
+    cal = load_json(CALIBRATION_FILE, DEFAULT_CALIBRATION)
+    preds = load_json(PREDICTIONS_FILE, {})
+    mdata = build_team_ratings(standings, all_games, xg_cache)
+    profiles = build_roster_profiles(fetch_players(current_nl_season()))
+
+    alerts, quiets = [], []
+    for g in selected:
+        res = _evaluate_game(g, used_date, all_games, mdata, profiles, cal)
+        if not res:
+            continue
+        preds[res["gid"]] = res["pred"]
+        if res["is_alert"]:
+            alerts.append(res["text"])
+        else:
+            quiets.append(res["text"])
+
+    if not alerts and not quiets:
         return
-
     d_fmt = datetime.strptime(used_date, "%Y-%m-%d").strftime("%d.%m.%Y")
-    parts: list[str] = []
-    if alert_blocks:
-        parts.append(
-            f"📣 <b>NL Check ({d_fmt}) — Bitte LoRo-Quoten senden!</b>\n"
-            f"Bei {len(alert_blocks)} Spiel(en) gibt es heute ein echtes Signal:"
-        )
-        parts.extend(alert_blocks)
-        if quiet_lines:
-            parts.append("<b>Rest ruhig (kein Screenshot nötig):</b>\n" + "\n".join(quiet_lines))
+    if alerts:
+        parts = [f"📣 <b>NL Check ({d_fmt}) — Bitte LoRo-Quoten senden!</b>"] + alerts
+        if quiets:
+            parts.append("<b>Rest ruhig (kein Screenshot nötig):</b>\n" + "\n".join(quiets))
+        msg = "\n\n".join(parts)
     else:
-        parts.append(
+        msg = (
             f"😴 <b>NL Check ({d_fmt}) — Kein Screenshot nötig</b>\n"
-            f"Heute gibt es keine Backup-Goalies, keine überraschenden Star-Ausfälle und kein Back-to-Back.\n\n"
-            + "\n".join(quiet_lines)
+            f"Keine schwachen Backup-Goalies, keine Star-Ausfälle, kein Back-to-Back.\n\n" + "\n".join(quiets)
         )
-
-    send_telegram("\n\n".join(parts), dry_run=dry_run)
+    send_telegram(msg, dry_run=dry_run)
     if not dry_run:
         save_json(PREDICTIONS_FILE, preds)
-        if mark_sent:
-            now_iso = datetime.now(TZ_CH).isoformat(timespec="seconds")
-            for gid in sent_ids:
-                sent_log.setdefault("pregame", {})[gid] = now_iso
-            save_json(SENT_LOG_FILE, sent_log)
 
 
 def run_postgame_date(target_date: str, day_games: list[dict[str, Any]], dry_run: bool, mark_sent: bool) -> None:
@@ -569,7 +680,7 @@ def run_postgame_date(target_date: str, day_games: list[dict[str, Any]], dry_run
     preds = load_json(PREDICTIONS_FILE, {})
     eval_log = load_json(EVAL_LOG_FILE, [])
     cal = load_json(CALIBRATION_FILE, DEFAULT_CALIBRATION)
-    sent_log = load_json(SENT_LOG_FILE, {"pregame": {}, "postgame": {}})
+    sent_log = load_json(SENT_LOG_FILE, {"pregame_alert": {}, "pregame_quiet_slot": {}, "postgame": {}})
 
     finished = [g for g in day_games if g.get("status") == "finished"]
     if not finished:
@@ -627,19 +738,10 @@ def main() -> int:
     all_games = fetch_games(season, nl_ids)
 
     if args.mode == "auto":
-        sent_log = load_json(SENT_LOG_FILE, {"pregame": {}, "postgame": {}})
+        run_auto_pregame(now_ch, standings, all_games, args.dry_run)
+        sent_log = load_json(SENT_LOG_FILE, {"postgame": {}})
         today = now_ch.strftime("%Y-%m-%d")
         yest = (now_ch.date() - timedelta(days=1)).strftime("%Y-%m-%d")
-        due = [
-            g for g in all_games
-            if g["_date_ch"] == today and g.get("status") != "finished"
-            and str(g["gameId"]) not in sent_log.get("pregame", {})
-            and PREGAME_MIN_BEFORE <= (g["_dt_ch"] - now_ch).total_seconds() / 60.0 <= PREGAME_MAX_BEFORE
-        ]
-        if due:
-            send_pregame(due, today, standings, all_games, fetch_players(season), args.dry_run, mark_sent=True)
-        else:
-            print(f"Auto Pregame ({now_ch.strftime('%H:%M')} CH): kein Spiel im 55-Min-Fenster.")
         for chk in (yest, today):
             if chk in sent_log.get("postgame", {}):
                 continue
@@ -660,7 +762,7 @@ def main() -> int:
                 used = up[0]["_date_ch"]
                 sel = [g for g in up if g["_date_ch"] == used]
         if sel:
-            send_pregame(sel, used, standings, all_games, fetch_players(season), args.dry_run, mark_sent=(args.mode == "pregame"))
+            run_manual_pregame(sel, used, standings, all_games, args.dry_run)
     elif args.mode == "postgame":
         run_postgame_date(target, [g for g in all_games if g["_date_ch"] == target], args.dry_run, mark_sent=True)
     return 0
