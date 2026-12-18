@@ -11,5 +11,83 @@
     "p_ml_home": 0.5818,
     "actual_home_win": 1,
     "brier_ml": 0.1749
+  },
+  {
+    "gameId": "20271105000204",
+    "date": "2026-12-18",
+    "match": "HCA vs EHCK",
+    "pred_xg_h": 3.096,
+    "pred_xg_a": 2.094,
+    "actual_h": 7,
+    "actual_a": 4,
+    "reg_total": 11,
+    "p_ml_home": 0.6685,
+    "actual_home_win": 1,
+    "brier_ml": 0.1099
+  },
+  {
+    "gameId": "20271105000205",
+    "date": "2026-12-18",
+    "match": "EHCB vs HCAP",
+    "pred_xg_h": 3.023,
+    "pred_xg_a": 2.884,
+    "actual_h": 4,
+    "actual_a": 6,
+    "reg_total": 10,
+    "p_ml_home": 0.5224,
+    "actual_home_win": 0,
+    "brier_ml": 0.2729
+  },
+  {
+    "gameId": "20271105000206",
+    "date": "2026-12-18",
+    "match": "FRI vs HCD",
+    "pred_xg_h": 3.519,
+    "pred_xg_a": 2.386,
+    "actual_h": 2,
+    "actual_a": 1,
+    "reg_total": 3,
+    "p_ml_home": 0.6777,
+    "actual_home_win": 1,
+    "brier_ml": 0.1039
+  },
+  {
+    "gameId": "20271105000207",
+    "date": "2026-12-18",
+    "match": "SCRJ vs GSHC",
+    "pred_xg_h": 2.99,
+    "pred_xg_a": 2.71,
+    "actual_h": 2,
+    "actual_a": 1,
+    "reg_total": 3,
+    "p_ml_home": 0.5458,
+    "actual_home_win": 1,
+    "brier_ml": 0.2063
+  },
+  {
+    "gameId": "20271105000208",
+    "date": "2026-12-18",
+    "match": "HCL vs EVZ",
+    "pred_xg_h": 2.608,
+    "pred_xg_a": 2.609,
+    "actual_h": 4,
+    "actual_a": 3,
+    "reg_total": 7,
+    "p_ml_home": 0.4998,
+    "actual_home_win": 1,
+    "brier_ml": 0.2502
+  },
+  {
+    "gameId": "20271105000209",
+    "date": "2026-12-18",
+    "match": "SCL vs LHC",
+    "pred_xg_h": 3.214,
+    "pred_xg_a": 2.211,
+    "actual_h": 3,
+    "actual_a": 1,
+    "reg_total": 4,
+    "p_ml_home": 0.6649,
+    "actual_home_win": 1,
+    "brier_ml": 0.1123
   }
 ]
