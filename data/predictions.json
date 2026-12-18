@@ -8,5 +8,75 @@
     "p_ml_home": 0.5818,
     "p_ov55": 0.5795,
     "lineups_confirmed": false
+  },
+  "20271105000204": {
+    "gameId": "20271105000204",
+    "date": "2026-12-18",
+    "match": "HCA vs EHCK",
+    "lam_h": 3.096,
+    "lam_a": 2.094,
+    "p_ml_home": 0.6685,
+    "p_ov55": 0.4164,
+    "lineups_confirmed": true
+  },
+  "20271105000205": {
+    "gameId": "20271105000205",
+    "date": "2026-12-18",
+    "match": "EHCB vs HCAP",
+    "lam_h": 3.023,
+    "lam_a": 2.884,
+    "p_ml_home": 0.5224,
+    "p_ov55": 0.5391,
+    "lineups_confirmed": true
+  },
+  "20271105000206": {
+    "gameId": "20271105000206",
+    "date": "2026-12-18",
+    "match": "FRI vs HCD",
+    "lam_h": 3.519,
+    "lam_a": 2.386,
+    "p_ml_home": 0.6777,
+    "p_ov55": 0.538,
+    "lineups_confirmed": true
+  },
+  "20271105000207": {
+    "gameId": "20271105000207",
+    "date": "2026-12-18",
+    "match": "SCRJ vs GSHC",
+    "lam_h": 2.99,
+    "lam_a": 2.71,
+    "p_ml_home": 0.5458,
+    "p_ov55": 0.5047,
+    "lineups_confirmed": true
+  },
+  "20271105000208": {
+    "gameId": "20271105000208",
+    "date": "2026-12-18",
+    "match": "HCL vs EVZ",
+    "lam_h": 2.608,
+    "lam_a": 2.609,
+    "p_ml_home": 0.4998,
+    "p_ov55": 0.4217,
+    "lineups_confirmed": true
+  },
+  "20271105000209": {
+    "gameId": "20271105000209",
+    "date": "2026-12-18",
+    "match": "SCL vs LHC",
+    "lam_h": 3.214,
+    "lam_a": 2.211,
+    "p_ml_home": 0.6649,
+    "p_ov55": 0.4573,
+    "lineups_confirmed": true
+  },
+  "20271105000210": {
+    "gameId": "20271105000210",
+    "date": "2026-12-18",
+    "match": "ZSC vs SCB",
+    "lam_h": 3.09,
+    "lam_a": 2.759,
+    "p_ml_home": 0.5537,
+    "p_ov55": 0.5296,
+    "lineups_confirmed": true
   }
 }
